@@ -1,0 +1,20 @@
+# Captured data / run output
+RPOC_Cell_Data/
+RPOC_GUI_Run_*/
+RPOC_MaxSpeedRun_*/
+RPOC_StreamRun_*/
+Widefield_Data/
+*.fits
+
+# Build artifacts
+build/
+dist/
+
+# Vendor SDK archive
+ASI_Windows_SDK_V1.41.zip
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/

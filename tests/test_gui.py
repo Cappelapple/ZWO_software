@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from zwo_widefield.core import AppSettings, CameraSettings, RunSettings  # noqa: E402
@@ -38,6 +39,37 @@ def test_widget_end_to_end(app, tmp_path):
         w.btn_connect.click()
         assert pump(app, 10, lambda: w.ctl.connected and w.viewer._raw is not None)
         assert w.viewer._raw.shape == (768, 1024)
+
+        # mouse wheel over an unfocused number box scrolls the panel, not the value
+        from PyQt6.QtCore import QPoint, QPointF
+        from PyQt6.QtGui import QWheelEvent
+        before = w.sp_exp.value()
+        ev = QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(0, 0), QPoint(0, -120),
+                         Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(w.sp_exp, ev)
+        assert w.sp_exp.value() == before
+
+        # rapid arrow clicks are not undone by the camera's replies
+        for _ in range(5):
+            w.sp_exp.stepUp()
+        target = w.sp_exp.value()
+        pump(app, 2, lambda: w._pending_applies == 0)
+        assert w.sp_exp.value() == pytest.approx(target)
+        assert w.ctl.settings.exposure_us == round(target * 1000)
+
+        # unapplied width edit survives a live gain change
+        w.sp_w.setValue(640)
+        w.sp_gain.setValue(130)
+        pump(app, 2, lambda: w._pending_applies == 0)
+        assert w.sp_w.value() == 640 and w.ctl.settings.width == 1024
+        w.sp_w.setValue(1024)
+
+        # fixed-interval checkbox controls the interval
+        assert w.run_settings_from_ui().interval_s == 0
+        w.chk_interval.setChecked(True)
+        w.sp_interval.setValue(0.25)
+        assert w.run_settings_from_ui().interval_s == 0.25
+        w.chk_interval.setChecked(False)
 
         # live exposure change goes to the camera without touching the image format
         w.sp_exp.setValue(3.0)

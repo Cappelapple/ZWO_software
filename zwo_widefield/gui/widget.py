@@ -11,8 +11,8 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
+from PyQt6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame,
                              QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
                              QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 
@@ -32,6 +32,20 @@ KIND_HELP = {
             "Exposure is set to the minimum automatically for this run.",
     "FLAT": "Evenly illuminated field (no sample structure), ~30–50% of full scale. Corrects uneven illumination.",
 }
+
+
+class _WheelGuard(QObject):
+    """Stops number boxes / drop-downs from grabbing the mouse wheel while you scroll the
+    panel. They only react to the wheel after you click into them."""
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Wheel and not obj.hasFocus():
+            area = obj.parent()
+            while area is not None and not isinstance(area, QScrollArea):
+                area = area.parent()
+            if area is not None:  # scroll the panel instead
+                QApplication.sendEvent(area.verticalScrollBar(), ev)
+            return True
+        return False
 
 
 class _Bridge(QObject):
@@ -67,7 +81,12 @@ class AcquisitionWidget(QWidget):
         self._prefer_sim = prefer_simulator
         self._last_seq = -1
         self._last_run_path: str | None = None
+        self._pending_applies = 0
         self._build()
+        self._wheel_guard = _WheelGuard(self)
+        for w in self.findChildren(QAbstractSpinBox) + self.findChildren(QComboBox):
+            w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # wheel alone doesn't give focus
+            w.installEventFilter(self._wheel_guard)
         self.load_settings(settings or AppSettings())
         self.refresh_cameras()
         self._set_connected_ui(False)
@@ -99,6 +118,8 @@ class AcquisitionWidget(QWidget):
             s.setSingleStep(step)
             s.setSuffix(suffix)
             s.setKeyboardTracking(False)
+            # arrows step in proportion to the value (0.1 → 0.11 …, 10 → 11 …)
+            s.setStepType(QAbstractSpinBox.StepType.AdaptiveDecimalStepType)
             s.setToolTip(tip)
             return s
 
@@ -153,7 +174,8 @@ class AcquisitionWidget(QWidget):
 
         # ---------- exposure & gain (applied live)
         self.g_exp = QGroupBox("Exposure && gain  (applied immediately)")
-        self.sp_exp = dspin(0.032, 2_000_000, 0.5, 3, 0.1, " ms", "Exposure time. Applied when you press Enter or leave the box.")
+        self.sp_exp = dspin(0.032, 2_000_000, 0.5, 3, 0.1, " ms",
+                            "Exposure time per frame. Applied when you press Enter, click away, or use the arrows.")
         self.sp_gain = spin(0, 600, 120, 10, "", "Sensor gain (0.1 dB steps). Higher = brighter but noisier per electron.")
         self.chk_autogain = QCheckBox("Auto gain (live view only)")
         self.chk_autogain.setToolTip("Adjusts gain to keep the image at 25–55% of full scale. Frozen during recordings.")
@@ -209,16 +231,30 @@ class AcquisitionWidget(QWidget):
         self.cmb_format = QComboBox()
         self.cmb_format.addItems(["TIFF stack (multi-frame)", "FITS (one file per frame)"])
         self.sp_frames = spin(1, 10_000_000, 600, 100, "", "Number of frames SAVED (after averaging).")
-        self.sp_interval = dspin(0, 86_400, 0, 3, 0.01, " s",
-                                 "Time between saved frames. 0 = as fast as the camera can go.")
-        self.sp_interval.setSpecialValueText("max speed")
-        self.sp_avg = spin(1, 256, 1, 1, "", "Average N raw frames into each saved frame (noise drops by √N; saved as 32-bit float).")
+        self.chk_interval = QCheckBox("Fixed interval")
+        self.chk_interval.setToolTip("Off: save frames as fast as the camera delivers them.\n"
+                                     "On: save one frame (or one averaged group) every N seconds.")
+        self.sp_interval = dspin(0.001, 86_400, 0.1, 3, 0.01, " s", "Time between saved frames.")
+        self.sp_interval.setEnabled(False)
+        self.chk_interval.toggled.connect(self.sp_interval.setEnabled)
+        self.chk_interval.toggled.connect(self._update_estimate)
+        irow = QHBoxLayout()
+        irow.addWidget(self.chk_interval)
+        irow.addWidget(self.sp_interval, 1)
+        self.sp_avg = spin(1, 256, 1, 1, "",
+                           "Each saved frame = the average of this many camera frames.\n"
+                           "1 = no averaging. 4 = noise drops 2× but 4× fewer saved frames per second.\n"
+                           "Averaged frames are saved as 32-bit float.")
         self.sp_ram = dspin(0.25, 512, 2.0, 2, 0.5, " GB",
-                            "RAM set aside to hold frames the disk hasn't written yet. Only matters if the disk is slower than the camera.")
-        self.sp_mag = dspin(0.01, 1000, 1.0, 2, 1, " ×", "Total magnification, so files carry the true pixel size at the sample (µm).")
+                            "Memory used as a safety buffer between camera and disk.\n"
+                            "Frames normally go straight to disk; this only fills up if the disk is slower than the camera.\n"
+                            "Bigger = longer fast bursts survive a slow disk. Doesn't change speed or file size.")
+        self.sp_mag = dspin(0.01, 1000, 1.0, 2, 1, " ×",
+                            "Total optical magnification (objective × tube lens). Only used to record the true pixel size\n"
+                            "at the sample (µm) in the metadata. Doesn't affect the image.")
         self.ed_notes = QLineEdit()
         self.ed_notes.setPlaceholderText("sample, objective, filters, …")
-        for w in (self.sp_frames, self.sp_interval, self.sp_avg, self.sp_ram):
+        for w in (self.sp_frames, self.sp_interval, self.sp_avg, self.sp_ram):  # noqa: B007
             w.valueChanged.connect(self._update_estimate)
         f = QFormLayout(self.g_run)
         f.addRow("Type", self.cmb_kind)
@@ -226,10 +262,10 @@ class AcquisitionWidget(QWidget):
         f.addRow("Folder", drow)
         f.addRow("Format", self.cmb_format)
         f.addRow("Frames", self.sp_frames)
-        f.addRow("Interval", self.sp_interval)
-        f.addRow("Average", self.sp_avg)
-        f.addRow("RAM buffer", self.sp_ram)
-        f.addRow("Magnification", self.sp_mag)
+        f.addRow("Timing", irow)
+        f.addRow("Frames averaged", self.sp_avg)
+        f.addRow("RAM safety buffer", self.sp_ram)
+        f.addRow("Total magnification", self.sp_mag)
         f.addRow("Notes", self.ed_notes)
         self.lbl_est = QLabel("")
         self.lbl_est.setWordWrap(True)
@@ -319,7 +355,7 @@ class AcquisitionWidget(QWidget):
                               bandwidth=self.sp_bw.value(), warmup_rate_c_per_min=self.sp_warm.value())
 
     def run_settings_from_ui(self) -> RunSettings:
-        return RunSettings(frames=self.sp_frames.value(), interval_s=self.sp_interval.value(),
+        return RunSettings(frames=self.sp_frames.value(), interval_s=self._interval_s(),
                            average=self.sp_avg.value(), output_dir=self.ed_dir.text().strip(),
                            name=self.ed_name.text().strip() or "run", kind=self.cmb_kind.currentText(),
                            file_format="tiff" if self.cmb_format.currentIndex() == 0 else "fits",
@@ -352,7 +388,9 @@ class AcquisitionWidget(QWidget):
             w.blockSignals(False)
         r = s.run
         self.sp_frames.setValue(r.frames)
-        self.sp_interval.setValue(r.interval_s)
+        self.chk_interval.setChecked(r.interval_s > 0)
+        if r.interval_s > 0:
+            self.sp_interval.setValue(r.interval_s)
         self.sp_avg.setValue(r.average)
         self.ed_dir.setText(r.output_dir)
         self.ed_name.setText(r.name)
@@ -362,7 +400,7 @@ class AcquisitionWidget(QWidget):
         self.sp_mag.setValue(r.magnification)
         self.ed_notes.setText(r.notes)
         if self.ctl.connected and not self.ctl.recording:
-            self.ctl.apply_settings(c)
+            self._request_apply(c, "all")
         self._update_estimate()
 
     def _save_preset(self):
@@ -457,8 +495,8 @@ class AcquisitionWidget(QWidget):
 
     def _apply_format(self):
         cs = self.camera_settings_from_ui()
-        self.ctl.apply_settings(replace(self.ctl.settings, width=cs.width, height=cs.height,
-                                        binning=cs.binning, bit_depth=cs.bit_depth))
+        self._request_apply(replace(self.ctl.settings, width=cs.width, height=cs.height,
+                                    binning=cs.binning, bit_depth=cs.bit_depth), "format")
 
     def _apply_live(self, *_):
         """Exposure, gain, cooler: cheap to change, applied without touching the image format."""
@@ -471,7 +509,18 @@ class AcquisitionWidget(QWidget):
         new = replace(self.ctl.settings, exposure_us=cs.exposure_us, gain=cs.gain, auto_gain=cs.auto_gain,
                       cooler_on=cs.cooler_on, target_temp_c=cs.target_temp_c,
                       high_speed_mode=cs.high_speed_mode, bandwidth=cs.bandwidth)
-        self.ctl.apply_settings(new)
+        self._request_apply(new, "live")
+
+    def _interval_s(self) -> float:
+        return self.sp_interval.value() if self.chk_interval.isChecked() else 0.0
+
+    def _request_apply(self, cs: CameraSettings, kind: str):
+        """Send settings to the camera. The boxes are only refreshed from the camera's answer
+        once no newer request is pending, so fast arrow clicks are never undone, and only the
+        fields this request changed are refreshed (unapplied width/height edits are kept)."""
+        self._pending_applies += 1
+        fut = self.ctl.apply_settings(cs)
+        fut.add_done_callback(lambda f: self._bridge.event.emit("_apply_done", (kind, f)))
 
     def _full_sensor(self):
         if self.ctl.connected:
@@ -499,6 +548,7 @@ class AcquisitionWidget(QWidget):
             self.chk_hs.setEnabled("HighSpeedMode" in ctrls)
             self.sp_bw.setEnabled("BandWidth" in ctrls)
             self.cmb_bits.setEnabled(True)
+            self._show_applied(self.ctl.settings, "all")
             sim = " — SIMULATED" if p["simulated"] else ""
             self.lbl_cam.setText(f"<b>{info.get('Name')}</b>{sim}<br>{info['MaxWidth']}×{info['MaxHeight']} px, "
                                  f"{info.get('PixelSize', 0):.2f} µm, {info.get('BitDepth', '?')}-bit ADC"
@@ -519,8 +569,13 @@ class AcquisitionWidget(QWidget):
                     self.chk_cooler.blockSignals(True)
                     self.chk_cooler.setChecked(False)
                     self.chk_cooler.blockSignals(False)
+        elif name == "_apply_done":
+            kind, fut = p
+            self._pending_applies = max(0, self._pending_applies - 1)
+            if self._pending_applies == 0 and fut.exception() is None:
+                self._show_applied(fut.result(), kind)
         elif name == "settings_applied":
-            self._show_applied(p)
+            self._format_dirty()
         elif name == "snapshot_saved":
             self._last_run_path = str(Path(p).parent)
             self.btn_open.setEnabled(True)
@@ -541,14 +596,16 @@ class AcquisitionWidget(QWidget):
             if not self.ctl.recording:
                 self._set_recording_ui(False)
 
-    def _show_applied(self, cs: CameraSettings):
-        ws = [self.sp_w, self.sp_h, self.sp_exp]
-        for w in ws:
+    def _show_applied(self, cs: CameraSettings, kind: str = "all"):
+        """Reflect values the camera adjusted (ROI rounding, exposure limits)."""
+        ws = []
+        if kind in ("format", "all"):
+            ws += [(self.sp_w, cs.width), (self.sp_h, cs.height)]
+        if kind in ("live", "all") and abs(self.sp_exp.value() * 1000 - cs.exposure_us) > 0.5:
+            ws.append((self.sp_exp, cs.exposure_us / 1000))
+        for w, v in ws:
             w.blockSignals(True)
-        self.sp_w.setValue(cs.width)
-        self.sp_h.setValue(cs.height)
-        self.sp_exp.setValue(cs.exposure_us / 1000)
-        for w in ws:
+            w.setValue(v)
             w.blockSignals(False)
         self._format_dirty()
 
@@ -706,7 +763,7 @@ class AcquisitionWidget(QWidget):
             if s["capturing"]:
                 rate = raw_k / el if el > 0 else 0
                 remaining = (raw_t - raw_k) / rate if rate else 0
-                ri = self.sp_interval.value()
+                ri = self._interval_s()
                 if ri > 0:  # paced run: remaining time points × interval
                     remaining = (saved_t - raw_k // max(1, raw_t // saved_t)) * ri
                 state = f"Recording  {_fmt_s(el)}  ·  ETA {_fmt_s(max(remaining, 0))}"

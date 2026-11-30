@@ -77,9 +77,34 @@ class MainWindow(QMainWindow):
             act.triggered.connect(lambda _=False, k=kind: self._inject(k))
             t.addAction(act)
         t.addSeparator()
+        sp = QAction("Speed test (find what limits FPS)…", self)
+        sp.triggered.connect(self._speed_test)
+        t.addAction(sp)
+        t.addSeparator()
         logs = QAction("Open log folder", self)
         logs.triggered.connect(lambda: self._open(APP_DIR / "logs"))
         t.addAction(logs)
+
+    def _speed_test(self):
+        ctl = self.acq.ctl
+        if not ctl.connected or ctl.recording:
+            QMessageBox.information(self, "Speed test", "Connect the camera (and stop any recording) first.")
+            return
+        if QMessageBox.question(self, "Speed test",
+                                "Measures real FPS for several image formats (~30 s). Exposure is set to the "
+                                "minimum during the test, and your settings are restored afterwards.\n\n"
+                                "Results appear in the Messages box. Start?") != QMessageBox.StandardButton.Yes:
+            return
+        import threading
+        from ..core.speedtest import run_speed_test
+
+        def work():
+            try:
+                run_speed_test(ctl)
+                log.info("Speed test finished; settings restored.")
+            except Exception as e:
+                log.error("Speed test failed: %s", e)
+        threading.Thread(target=work, name="speedtest", daemon=True).start()
 
     def _inject(self, kind):
         b = self.acq.ctl.backend

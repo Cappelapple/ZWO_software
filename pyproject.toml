@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zwo_widefield"
+version = "0.2.0"
+description = "High-speed ZWO ASI camera acquisition for widefield microscopy (Qt-free core + optional GUI, with a camera simulator)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "tifffile>=2023.7",
+    "zwoasi>=0.1",
+    "psutil>=5.9",
+]
+
+[project.optional-dependencies]
+gui = ["PyQt6>=6.5", "pyqtgraph>=0.13"]
+fits = ["astropy>=5.0"]
+all = ["PyQt6>=6.5", "pyqtgraph>=0.13", "astropy>=5.0"]
+dev = ["pytest>=7", "pyinstaller>=6"]
+
+[project.scripts]
+zwo-widefield = "zwo_widefield.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["zwo_widefield*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
